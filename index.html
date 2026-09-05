@@ -170,37 +170,66 @@ var STATUS_COLOR={'New':'#a59c9b','Acknowledged':'#5cc9bc','In review':'#deaf5c'
 var EDIT_FIELDS=['status','reviewer','notes','decision_date','rate','contract','payment_status','word_count','deadline'];
 
 var state={data:[],filters:{search:'',section:'',form:'',reviewer:'',statuses:[]},activeId:null};
+var loadGeneration=0;
 
 function cfg(){ return {url:localStorage.getItem('fireCfpUrl')||'https://script.google.com/macros/s/AKfycbwXSpJzh6IWSTPQDb5qP-h7B90er5NdGKqk_8nzQg5WmI2EkRn5AC-mcOiaIZAynN5x/exec',token:localStorage.getItem('fireCfpToken')||'THE-FIRE-IS-STILL-BURNING'}; }
 function setCfg(url,token){ localStorage.setItem('fireCfpUrl',url); localStorage.setItem('fireCfpToken',token); }
 
-function jsonp(url,params,cb){
+function jsonp(url,params,cb,timeoutMs){
   var name='__fireCb'+Math.random().toString(36).slice(2);
   var qs=Object.keys(params).map(function(k){return encodeURIComponent(k)+'='+encodeURIComponent(params[k]);}).join('&');
   var s=document.createElement('script');
   var done=false;
-  window[name]=function(data){ done=true; cleanup(); cb(null,data); };
-  function cleanup(){ delete window[name]; if(s.parentNode) s.parentNode.removeChild(s); }
-  s.onerror=function(){ if(!done){ cleanup(); cb(new Error('load failed')); } };
+  var timer=null;
+  function removeScript(){ if(s.parentNode) s.parentNode.removeChild(s); }
+  function deleteCallback(){ try{ delete window[name]; }catch(e){ window[name]=undefined; } }
+  function retireCallback(){
+    window[name]=function(){};
+    setTimeout(deleteCallback,60000);
+  }
+  function finish(err,data,mayArriveLate){
+    if(done) return;
+    done=true;
+    if(timer) clearTimeout(timer);
+    removeScript();
+    if(mayArriveLate) retireCallback(); else deleteCallback();
+    cb(err,data);
+  }
+  window[name]=function(data){ finish(null,data,false); };
+  s.onerror=function(){ finish(new Error('Network request failed'),null,true); };
   s.src=url+(url.indexOf('?')>-1?'&':'?')+qs+'&callback='+name;
   document.body.appendChild(s);
-  setTimeout(function(){ if(!done){ cleanup(); cb(new Error('timed out')); } },10000);
+  timer=setTimeout(function(){ finish(new Error('Request timed out'),null,true); },timeoutMs||15000);
 }
 
 function load(){
   var c=cfg();
   if(!c.url){ openSettings(); return; }
-  document.getElementById('lastSync').textContent='Loading…';
-  jsonp(c.url,{token:c.token},function(err,data){
-    if(err || !data || data.error){
-      document.getElementById('lastSync').textContent='Load failed — check Settings';
-      return;
-    }
-    state.data=data;
-    document.getElementById('lastSync').textContent='Synced '+new Date().toLocaleTimeString();
-    populateFilterOptions();
-    render();
-  });
+  var generation=++loadGeneration;
+  var maxAttempts=3;
+  function attempt(number){
+    if(generation!==loadGeneration) return;
+    document.getElementById('lastSync').textContent=number===1?'Loading…':'Retrying '+number+' of '+maxAttempts+'…';
+    jsonp(c.url,{token:c.token},function(err,data){
+      if(generation!==loadGeneration) return;
+      var failure=err || (!data && new Error('Empty response')) || (data && data.error && new Error(data.error));
+      if(failure){
+        if(number<maxAttempts){
+          setTimeout(function(){ attempt(number+1); },number===1?1000:2500);
+          return;
+        }
+        document.getElementById('lastSync').textContent=failure.message==='Request timed out'
+          ?'Load timed out after 3 attempts'
+          :'Load failed after 3 attempts: '+failure.message;
+        return;
+      }
+      state.data=data;
+      document.getElementById('lastSync').textContent='Synced '+new Date().toLocaleTimeString();
+      populateFilterOptions();
+      render();
+    },15000);
+  }
+  attempt(1);
 }
 
 function populateFilterOptions(){
