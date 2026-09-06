@@ -68,6 +68,10 @@ tbody tr{cursor:pointer}
 .editf textarea{min-height:70px;resize:vertical}
 .hr{border:0;border-top:2px solid var(--ink-900);margin:1.5rem 0}
 .drawer__save{width:100%;margin-top:1.25rem;padding:0.8rem}
+.btn:disabled,.drawer__close:disabled{opacity:0.6;cursor:wait}
+.save-status{font-size:0.88rem;margin:0.75rem 0 0;overflow-wrap:anywhere}
+.save-status[data-kind="error"]{color:var(--flame-700)}
+.save-status[data-kind="saved"]{color:var(--turquoise-600)}
 .modal{position:fixed;inset:0;z-index:60;background:rgba(32,21,20,0.6);display:flex;align-items:center;justify-content:center}
 .modal[hidden]{display:none}
 .modal__card{background:var(--bone-50);border:3px solid var(--ink-900);padding:1.75rem;width:min(440px,92vw)}
@@ -149,6 +153,7 @@ a:hover{color:var(--flame-700)}
     </div>
   </div>
   <button class="btn btn--flame drawer__save" id="btnSave" type="button">Save changes</button>
+  <p class="save-status" id="saveStatus" role="status" aria-live="polite" aria-atomic="true">Changes are saved only when you select Save changes.</p>
 </div>
 
 <div class="modal" id="settingsModal" hidden>
@@ -171,6 +176,8 @@ var EDIT_FIELDS=['status','reviewer','notes','decision_date','rate','contract','
 
 var state={data:[],filters:{search:'',section:'',form:'',reviewer:'',statuses:[]},activeId:null};
 var loadGeneration=0;
+var review={baseline:null,saving:false,uncertain:{}};
+var REVIEW_INPUTS={status:'eStatus',reviewer:'eReviewer',notes:'eNotes',decision_date:'eDecisionDate',rate:'eRate',contract:'eContract',payment_status:'ePayment',word_count:'eWordCount',deadline:'eDeadline'};
 
 function cfg(){ return {url:localStorage.getItem('fireCfpUrl')||'https://script.google.com/macros/s/AKfycbwXSpJzh6IWSTPQDb5qP-h7B90er5NdGKqk_8nzQg5WmI2EkRn5AC-mcOiaIZAynN5x/exec',token:localStorage.getItem('fireCfpToken')||'THE-FIRE-IS-STILL-BURNING'}; }
 function setCfg(url,token){ localStorage.setItem('fireCfpUrl',url); localStorage.setItem('fireCfpToken',token); }
@@ -203,6 +210,7 @@ function jsonp(url,params,cb,timeoutMs){
 }
 
 function load(){
+  if(review.saving) return;
   var c=cfg();
   if(!c.url){ openSettings(); return; }
   var generation=++loadGeneration;
@@ -212,7 +220,7 @@ function load(){
     document.getElementById('lastSync').textContent=number===1?'Loading…':'Retrying '+number+' of '+maxAttempts+'…';
     jsonp(c.url,{token:c.token},function(err,data){
       if(generation!==loadGeneration) return;
-      var failure=err || (!data && new Error('Empty response')) || (data && data.error && new Error(data.error));
+      var failure=err || (data && data.error && new Error(data.error)) || (!Array.isArray(data) && new Error('Invalid submissions response'));
       if(failure){
         if(number<maxAttempts){
           setTimeout(function(){ attempt(number+1); },number===1?1000:2500);
@@ -331,6 +339,8 @@ function renderTiles(){
 }
 
 function openDrawer(id){
+  if(review.saving) return;
+  if(state.activeId!==null && reviewHasChanges() && !window.confirm('Discard the unsaved or unverified changes in this submission?')) return;
   var r=state.data.filter(function(x){return String(x.id)===String(id);})[0];
   if(!r) return;
   state.activeId=id;
@@ -345,49 +355,133 @@ function openDrawer(id){
   sampleEl.innerHTML=r.sample?('<a href="'+esc(r.sample)+'" target="_blank" rel="noopener">'+esc(r.sample)+'</a>'):'—';
   document.getElementById('dReceived').textContent=r.received?new Date(r.received).toLocaleString():'—';
 
-  fillSelect2('eStatus',STATUSES,r.status);
-  fillSelect2('eReviewer',[''].concat(REVIEWERS),r.reviewer);
-  document.getElementById('eNotes').value=r.notes||'';
-  document.getElementById('eDecisionDate').value=r.decision_date||'';
-  document.getElementById('eRate').value=r.rate||'';
-  document.getElementById('eContract').value=r.contract||'';
-  document.getElementById('ePayment').value=r.payment_status||'';
-  document.getElementById('eWordCount').value=r.word_count||'';
-  document.getElementById('eDeadline').value=r.deadline||'';
+  fillReviewInputs(r);
+  review.baseline=readReviewInputs();
+  review.uncertain={};
+  setReviewStatus('Changes are saved only when you select Save changes.','');
 
   document.getElementById('overlay').hidden=false;
   document.getElementById('drawer').hidden=false;
 }
 function fillSelect2(id,opts,val){
   var sel=document.getElementById(id);
+  val=val==null?'':String(val);
+  if(opts.indexOf(val)===-1) opts=opts.concat([val]);
   sel.innerHTML=opts.map(function(o){return '<option value="'+esc(o)+'">'+(o?esc(o):'—')+'</option>';}).join('');
   sel.value=val||'';
 }
-function closeDrawer(){ document.getElementById('overlay').hidden=true; document.getElementById('drawer').hidden=true; state.activeId=null; }
+function closeDrawer(){
+  if(review.saving) return;
+  if(reviewHasChanges() && !window.confirm('Discard the unsaved or unverified changes in this submission?')) return;
+  document.getElementById('overlay').hidden=true;
+  document.getElementById('drawer').hidden=true;
+  state.activeId=null;
+  review.baseline=null;
+  review.uncertain={};
+}
+
+function reviewValue(key,value){
+  var text=value==null?'':String(value);
+  if(key==='decision_date' || key==='deadline') return /^\d{4}-\d{2}-\d{2}/.test(text)?text.slice(0,10):text;
+  if((key==='rate' || key==='word_count') && text!=='' && isFinite(Number(text))) return String(Number(text));
+  return text.replace(/\r\n/g,'\n');
+}
+function fillReviewInputs(row){
+  fillSelect2('eStatus',STATUSES,row.status);
+  fillSelect2('eReviewer',[''].concat(REVIEWERS),row.reviewer);
+  EDIT_FIELDS.forEach(function(key){
+    if(key!=='status' && key!=='reviewer') document.getElementById(REVIEW_INPUTS[key]).value=reviewValue(key,row[key]);
+  });
+}
+function readReviewInputs(){
+  var values={};
+  EDIT_FIELDS.forEach(function(key){ values[key]=document.getElementById(REVIEW_INPUTS[key]).value; });
+  return values;
+}
+function reviewHasChanges(){
+  if(!review.baseline) return false;
+  if(Object.keys(review.uncertain).length) return true;
+  var values=readReviewInputs();
+  return EDIT_FIELDS.some(function(key){ return values[key]!==review.baseline[key]; });
+}
+function setReviewStatus(message,kind){
+  var el=document.getElementById('saveStatus');
+  el.textContent=message;
+  el.setAttribute('data-kind',kind);
+}
+function setReviewBusy(busy){
+  review.saving=busy;
+  EDIT_FIELDS.forEach(function(key){ document.getElementById(REVIEW_INPUTS[key]).disabled=busy; });
+  ['btnSave','drawerClose','btnRefresh','btnSettings'].forEach(function(id){ document.getElementById(id).disabled=busy; });
+  document.getElementById('btnSave').textContent=busy?'Saving and verifying…':'Save changes';
+  document.getElementById('drawer').setAttribute('aria-busy',busy?'true':'false');
+}
 
 function saveDrawer(){
-  var c=cfg(); if(!state.activeId) return;
-  var patch={
-    status:document.getElementById('eStatus').value,
-    reviewer:document.getElementById('eReviewer').value,
-    notes:document.getElementById('eNotes').value,
-    decision_date:document.getElementById('eDecisionDate').value,
-    rate:document.getElementById('eRate').value,
-    contract:document.getElementById('eContract').value,
-    payment_status:document.getElementById('ePayment').value,
-    word_count:document.getElementById('eWordCount').value,
-    deadline:document.getElementById('eDeadline').value
-  };
-  var row=state.data.filter(function(x){return String(x.id)===String(state.activeId);})[0];
-  if(row) Object.keys(patch).forEach(function(k){ row[k]=patch[k]; });
-  render(); closeDrawer();
-
-jsonp(c.url,{token:c.token,action:'update',id:state.activeId,patch:JSON.stringify(patch)},function(err,res){
-      if(err || !res || !res.ok){ load(); }
+  if(review.saving || state.activeId===null || !review.baseline) return;
+  var c=cfg(),id=String(state.activeId),values=readReviewInputs(),patch={};
+  var previousUncertain={};
+  Object.keys(review.uncertain).forEach(function(key){ previousUncertain[key]=true; });
+  EDIT_FIELDS.forEach(function(key){
+    if(values[key]!==review.baseline[key] || review.uncertain[key]) patch[key]=values[key];
   });
+  if(!Object.keys(patch).length){ setReviewStatus('No unsaved changes.',''); return; }
+  for(var i=0;i<EDIT_FIELDS.length;i++){
+    var field=EDIT_FIELDS[i];
+    if(!Object.prototype.hasOwnProperty.call(patch,field)) continue;
+    var input=document.getElementById(REVIEW_INPUTS[field]);
+    if(input.reportValidity && !input.reportValidity()) return;
+  }
+  // Invalidate earlier reads and keep the immutable submission ID throughout the save.
+  ++loadGeneration;
+  // An unconfirmed write may have committed. Keep its fields in later explicit
+  // saves, even when the user intentionally changes them back to the old baseline.
+  Object.keys(patch).forEach(function(key){ review.uncertain[key]=true; });
+  setReviewBusy(true);
+  setReviewStatus('Saving changes to the sheet…','');
+  function failed(message,definitelyRejected){
+    if(definitelyRejected) review.uncertain=previousUncertain;
+    setReviewBusy(false);
+    setReviewStatus(message+' Your draft is still here; it has not been discarded.','error');
+  }
+  function verify(number){
+    setReviewStatus(number===1?'Checking the saved values in the sheet…':'Retrying save verification ('+number+' of 3)…','');
+    // Only reads retry. Never automatically repeat a write after an uncertain response.
+    jsonp(c.url,{token:c.token},function(err,data){
+      var valid=!err && Array.isArray(data);
+      var row=valid?data.filter(function(item){return String(item.id)===id;})[0]:null;
+      var matches=row && Object.keys(patch).every(function(key){
+        return reviewValue(key,row[key])===reviewValue(key,patch[key]);
+      });
+      if(matches){
+        state.data=data;
+        fillReviewInputs(row);
+        review.baseline=readReviewInputs();
+        review.uncertain={};
+        populateFilterOptions();
+        render();
+        setReviewBusy(false);
+        document.getElementById('lastSync').textContent='Synced '+new Date().toLocaleTimeString();
+        setReviewStatus('Saved and verified in the sheet at '+new Date().toLocaleTimeString()+'.','saved');
+        return;
+      }
+      if(number<3){ setTimeout(function(){ verify(number+1); },number===1?1000:2500); return; }
+      failed(valid?'Save not confirmed: the sheet did not return the changes.':'Save status unknown: the sheet could not be read. Check your connection before trying again.');
+    },15000);
+  }
+  jsonp(c.url,{token:c.token,action:'update',id:id,patch:JSON.stringify(patch)},function(err,res){
+    if(!err && res && (res.error || res.ok===false)){
+      failed('Save rejected: '+String(res.error || 'the server did not accept the update')+'.',true);
+      return;
+    }
+    // Even an acknowledgement is not proof of persistence. Read the row back.
+    // If the write response was lost, this also avoids an unnecessary second write.
+    verify(1);
+  },30000);
 }
 
 function openSettings(){
+  if(review.saving) return;
   var c=cfg();
   document.getElementById('cfgUrl').value=c.url;
   document.getElementById('cfgToken').value=c.token;
@@ -415,6 +509,17 @@ document.getElementById('cfgSave').addEventListener('click',function(){
 document.getElementById('drawerClose').addEventListener('click',closeDrawer);
 document.getElementById('overlay').addEventListener('click',closeDrawer);
 document.getElementById('btnSave').addEventListener('click',saveDrawer);
+EDIT_FIELDS.forEach(function(key){
+  var input=document.getElementById(REVIEW_INPUTS[key]);
+  function changed(){
+    if(!review.saving) setReviewStatus(reviewHasChanges()?'Unsaved changes. Select Save changes to store your review.':'No unsaved changes.','');
+  }
+  input.addEventListener('input',changed);
+  input.addEventListener('change',changed);
+});
+window.addEventListener('beforeunload',function(event){
+  if(review.saving || reviewHasChanges()){ event.preventDefault(); event.returnValue=''; }
+});
 document.getElementById('fSearch').addEventListener('input',function(e){ state.filters.search=e.target.value; render(); });
 document.getElementById('fSection').addEventListener('change',function(e){ state.filters.section=e.target.value; render(); });
 document.getElementById('fForm').addEventListener('change',function(e){ state.filters.form=e.target.value; render(); });
