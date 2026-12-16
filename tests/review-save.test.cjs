@@ -37,7 +37,7 @@ function harness(overrides={}){
   context.jsonp=(url,params,cb,timeout)=>requests.push({url,params,cb,timeout});
   const row={
     id:'message-id-123',name:'Synthetic test submission',status:'New',reviewer:'',
-    notes:'Original notes',decision_date:'',rate:'',contract:'',payment_status:'',
+    have_piece:'',notes:'Original notes',decision_date:'',rate:'',contract:'',payment_status:'',
     word_count:'',deadline:'',...overrides,
   };
   context.state.data=[row];
@@ -155,10 +155,10 @@ test('only changed fields are sent; zero values, dates, and legacy statuses are 
   assert.deepEqual(h.patch(),{notes:'Only notes changed'});
 });
 
-test('all nine review fields round-trip with date and numeric normalization',()=>{
+test('all ten review fields round-trip with date and numeric normalization',()=>{
   const h=harness();
   const changes={
-    status:'In review',reviewer:'Atlas',notes:'Line one\n\nUnicode: café 火',
+    status:'In review',reviewer:'Atlas',have_piece:'REQUESTED',notes:'Line one\n\nUnicode: café 火',
     decision_date:'2026-09-05',rate:'250',contract:'Sent',payment_status:'Unpaid',
     word_count:'1200',deadline:'2026-10-01',
   };
@@ -282,4 +282,42 @@ test('a definite initial rejection does not mark baseline values as potentially 
   assert.equal(h.context.reviewHasChanges(),false);
   h.context.saveDrawer();
   assert.equal(h.requests.length,1);
+});
+
+test('piece-received status saves alone and is verified on readback',()=>{
+  const h=harness();
+  h.element('eHavePiece').value='YES';
+  h.context.saveDrawer();
+  assert.deepEqual(h.patch(),{have_piece:'YES'});
+  h.respond(0,null,{ok:true});
+  h.respond(1,null,[{...h.row,have_piece:'YES'}]);
+  assert.equal(h.element('saveStatus').getAttribute('data-kind'),'saved');
+  assert.equal(h.element('eHavePiece').value,'YES');
+});
+
+test('a backend that ignores the piece field cannot claim a verified save',()=>{
+  const h=harness();
+  h.element('eHavePiece').value='REQUESTED';
+  h.context.saveDrawer();
+  h.respond(0,null,{ok:true});
+  for(let index=1;index<=3;index++){
+    h.respond(index,null,[h.row]);
+    if(index<3) h.nextTimer();
+  }
+  assert.match(h.element('saveStatus').textContent,/Save not confirmed/);
+  assert.equal(h.element('eHavePiece').value,'REQUESTED');
+});
+
+test('legacy piece values are preserved and the filter matches case-insensitively',()=>{
+  const h=harness({have_piece:'Yes'});
+  assert.equal(h.element('eHavePiece').value,'Yes');
+  h.context.state.data=[
+    {id:'a',have_piece:'Yes'},{id:'b',have_piece:'REQUESTED'},{id:'c',have_piece:'N/A'},{id:'d'},
+  ];
+  const ids=f=>{h.context.state.filters.piece=f;return h.context.filtered().map(r=>r.id);};
+  assert.deepEqual(ids('YES'),['a']);
+  assert.deepEqual(ids('REQUESTED'),['b']);
+  assert.deepEqual(ids('N/A'),['c']);
+  assert.deepEqual(ids('__none'),['d']);
+  assert.deepEqual(ids(''),['a','b','c','d']);
 });
